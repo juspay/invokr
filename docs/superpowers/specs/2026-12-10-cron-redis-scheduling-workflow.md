@@ -4,6 +4,28 @@
 **Base:** `main` at [`0fd76ee`][base] (v0.6.3). Every "today" link points at that commit.
 **Replaces:** pg_cron as the thing that decides *when* a CRON job runs.
 
+## Read this first: who does what
+
+Today pg_cron does two jobs at once. It notices that a CRON job is due, and it inserts the `executions` row
+that the worker then delivers. This design splits that work across a few small pieces. The names below are
+used everywhere in this doc.
+
+| Piece | What it does, in plain words | Talks to |
+|---|---|---|
+| **Timer** | An alarm for one job: "job X is next due at time T". Each ACTIVE CRON job has exactly one, stored in Redis. It holds only the job id and the time: no payload, no endpoint, no status. Timers are split into 64 groups, called *shards*, so the work can be spread across processes | (stored in Redis) |
+| **Ticker** | A new background loop, named after its tick every 250 ms. On each tick it picks out the timers that are due (up to 60 s early) and moves them to a waiting line (a Redis Stream). It knows nothing about cron expressions and never touches Postgres | Redis only |
+| **Booker** | A new background loop, named because it *books* the run: it writes the `executions` row that the worker will deliver, the same row pg_cron inserts today. It takes each due timer off the waiting line and locks that job's row in Postgres. Then it checks that the timer's time still equals the job's `cron_next_run_at`. If it doesn't, the timer is stale or a repeat, and nothing is booked. If it does, the booker inserts the run, moves `cron_next_run_at` to the next fire time, commits, and sets the job's next timer | Postgres, then Redis |
+| **Watchdog** | A check inside the booker that runs every 30 s. It finds ACTIVE jobs whose timer has gone missing from Redis and sets the timer again from Postgres. Each shard also has one marker key (a *sentinel*). If a marker disappears, Redis has lost that shard's data, and the watchdog rebuilds the whole shard from Postgres | Postgres, then Redis |
+| **Worker** | The existing loop that claims `QUEUED` executions and makes the HTTP call. **Unchanged** | Postgres |
+
+The ticker, booker and watchdog are new loops in the existing worker binary. You choose which loops a
+process runs with `INVOKR_WORKER_ROLES` (§15). The full flow is:
+
+**API saves the job and sets its timer → ticker sees the timer is due → booker books the run in Postgres and
+sets the next timer → worker delivers the run.**
+
+§3 has the full vocabulary, including fire, occurrence, lookahead and misfire.
+
 **How to discuss this doc.** Every step has a number (for example **8.4**). Every failure case has an id
 (**F1–F20**) and every open decision has an id (**D1–D20**). Comment on the PR line, or quote the number in
 your reply ("On 8.4: …") so each thread stays on one point.
@@ -41,14 +63,17 @@ your reply ("On 8.4: …") so each thread stays on one point.
 - **Postgres stays the record.** The `jobs` row keeps the cron expression, the time zone, the status, and
   `cron_next_run_at`. Today `cron_next_run_at` goes stale after the first run. In this design it becomes the
   true next fire time.
-- **Redis is only an alarm clock.** For each ACTIVE CRON job it holds one entry, "job X next fires at time
-  T". It holds no payload, no endpoint and no status.
-- **When an alarm goes off, Postgres decides.** A booker locks the job row and checks that the alarm matches
-  `cron_next_run_at`. Only then does it insert one `executions` row, move `cron_next_run_at` forward and set
-  the next alarm.
+- **Redis is only an alarm clock.** For each ACTIVE CRON job it holds one *timer*, "job X next fires at time
+  T". The timer holds no payload, no endpoint and no status.
+- **A Redis-only loop, the ticker, watches the clock.** Every 250 ms it moves timers that are due (up to 60 s
+  early) into a Redis Stream. It never touches Postgres.
+- **When a timer goes off, Postgres decides.** The *booker* is a new loop that turns a due timer into a run.
+  It reads the timer from the stream, locks the job row, and checks that the timer's time equals
+  `cron_next_run_at`. Only then does it insert one `executions` row (this is "booking" the run), move
+  `cron_next_run_at` forward and set the next timer.
 - **The existing worker delivers the run unchanged.** It claims `QUEUED` executions exactly as it does today.
-- **Anything Redis loses can be rebuilt from Postgres.** A watchdog notices jobs whose alarm went missing and
-  sets it again.
+- **Anything Redis loses can be rebuilt from Postgres.** The *watchdog*, a 30 s check inside the booker,
+  finds jobs whose timer went missing and sets it again.
 
 The design rests on one rule: **every failure ends either as a duplicate that changes nothing, or as a
 bounded delay.** Nothing is silently lost, and nothing loops silently.
@@ -76,7 +101,8 @@ Everything after the execution row exists (claim, HTTP call, retries, attempts) 
 
 ## 3. Names used in this doc
 
-Each part has one name, used everywhere in this doc.
+Each part has one name, used everywhere in this doc. "Read this first" at the top explains the roles in plain
+words. This table is the full list for reference.
 
 | Name | What it is |
 |---|---|
@@ -85,7 +111,7 @@ Each part has one name, used everywhere in this doc.
 | **Fire** | A timer that came due and was moved into the shard's Redis stream, waiting to be booked |
 | **Occurrence** / `scheduled_for` | The time a run was *due* (the timer's score), not the time any code happened to run |
 | **Ticker** | New loop. Talks to **Redis only**. Moves due timers into the stream. Knows nothing about cron |
-| **Booker** | New loop. Reads fires from the stream and books the run in **Postgres**, then sets the next timer. Also runs the watchdog |
+| **Booker** | New loop. Reads fires from the stream and *books* the run: writes the `executions` row in **Postgres** after checking the fire against `cron_next_run_at`, then sets the next timer. Also runs the watchdog |
 | **Watchdog** | Part of the booker. Every 30 s it finds ACTIVE jobs whose timer went missing and sets it again |
 | **Sentinel** | One small Redis key per shard. If it is gone, Redis lost that shard's data, so the shard is rebuilt from Postgres |
 | **Worker** | The existing poll loop in `crates/worker/src/poller.rs`. Unchanged |
