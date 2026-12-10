@@ -31,6 +31,52 @@
 - **attempt:** one try at an execution. A retried execution has several attempts.
 - **`SKIP LOCKED`:** a Postgres clause. When two workers look for work at the same time, each skips rows the other has locked instead of waiting, so a row can't be claimed twice.
 
+**Who reads and writes what:**
+
+```mermaid
+flowchart LR
+    CL["Client"] -->|"POST, PUT, cancel /v1/jobs"| API["API process"]
+    subgraph PG["Postgres, writer only"]
+        subgraph WS["workspace schema"]
+            JOBS[("jobs")]
+            EPS[("endpoints")]
+            EXS[("executions")]
+            ATT[("attempts, execution_logs")]
+        end
+        subgraph CRS["pg_cron"]
+            CJ[("cron.job")]
+            CRD[("cron.job_run_details")]
+            LA["launcher, a background process"]
+        end
+    end
+    subgraph WK["Worker processes"]
+        PO["poller"] --> PI["pipeline"]
+    end
+    API -->|"insert, retire"| JOBS
+    API -->|"cron.schedule, cron.unschedule"| CJ
+    LA -->|"reads schedules"| CJ
+    LA -->|"runs the stored INSERT"| EXS
+    LA -.->|"the INSERT reads job and endpoint"| JOBS
+    LA -->|"logs each run"| CRD
+    PO -->|"claim, SKIP LOCKED"| EXS
+    PI -->|"reads"| EPS
+    PI -->|"writes"| ATT
+    PI -->|"calls"| TGT["Endpoint: HTTP, Kafka, Redis stream"]
+```
+
+**How the tables relate:**
+
+```mermaid
+erDiagram
+    endpoints ||--o{ jobs : "jobs.endpoint = name"
+    jobs ||--o{ executions : "job_id"
+    executions ||--o{ attempts : "execution_id"
+    executions ||--o{ execution_logs : "execution_id"
+    jobs ||--o| cron_job : "matched by jobname only, no foreign key"
+    cron_job ||--o{ cron_job_run_details : "jobid"
+    jobs |o--o| jobs : "previous_version_id"
+```
+
 ## 2. Overview
 
 ```mermaid
@@ -42,21 +88,21 @@ sequenceDiagram
     participant W as Worker
     participant EP as Endpoint
 
-    C->>API: POST /v1/jobs (trigger = CRON)
-    API->>PG: BEGIN; INSERT INTO jobs
-    API->>CR: cron.schedule(name, expression, INSERT command)
+    C->>API: POST /v1/jobs with trigger CRON
+    API->>PG: BEGIN, then INSERT INTO jobs
+    API->>CR: cron.schedule with name, expression and INSERT command
     API->>PG: COMMIT
-    API-->>C: 201 { job_id, next_run_at }
+    API-->>C: 201 with job_id and next_run_at
 
-    loop each minute the expression matches (evaluated in GMT)
-        CR->>PG: run stored command → INSERT INTO executions (QUEUED)
+    loop each minute the expression matches, evaluated in GMT
+        CR->>PG: run stored command, INSERT INTO executions as QUEUED
     end
 
     loop every 200 ms while idle
-        W->>PG: BEGIN; claim one due row (FOR UPDATE SKIP LOCKED) → RUNNING
-        W->>EP: call endpoint (transaction still open)
+        W->>PG: BEGIN, claim one due row with SKIP LOCKED, now RUNNING
+        W->>EP: call endpoint, transaction still open
         EP-->>W: response
-        W->>PG: INSERT attempts + logs; UPDATE status; COMMIT
+        W->>PG: write attempt, logs and final status, then COMMIT
     end
 ```
 
@@ -103,13 +149,41 @@ Content-Type: application/json
 }
 ```
 
+At a glance:
+
+```mermaid
+flowchart TD
+    A["POST /v1/jobs"] --> B{"Authenticated, and workspace headers resolve to a schema?"}
+    B -->|"no"| B1["401, 400 or 404"]
+    B -->|"yes"| C{"Body parses, and cron has 5 valid fields?"}
+    C -->|"no"| C1["400 INVALID_REQUEST"]
+    C -->|"yes"| D{"Endpoint exists and is not INTERNAL?"}
+    D -->|"no"| D1["404 ENDPOINT_NOT_FOUND, or 400"]
+    D -->|"yes"| E{"Endpoint has a payload spec and input is set?"}
+    E -->|"yes"| E2{"input matches the JSON Schema?"}
+    E2 -->|"no"| E3["422 INPUT_VALIDATION_FAILED"]
+    E2 -->|"yes"| F
+    E -->|"no"| F{"idempotency_key already used on this endpoint?"}
+    F -->|"yes"| F1["200 with the existing job, nothing created"]
+    F -->|"no"| G{"timezone is a valid IANA name?"}
+    G -->|"no"| G1["400 INVALID_REQUEST"]
+    G -->|"yes"| H["next_run_at = first match after starts_at, in the job time zone. Display only."]
+    H --> I
+    subgraph TX["One transaction"]
+        I["INSERT jobs row: ACTIVE, version 1"] --> J["cron.schedule: name invokr_schema_jobid, the expression, the INSERT command"]
+    end
+    J --> K{"Both succeeded?"}
+    K -->|"no"| K1["ROLLBACK. 409 duplicate key, 404 endpoint gone, or 500"]
+    K -->|"yes"| L["COMMIT. 201 with job_id and next_run_at. No execution exists yet."]
+```
+
 The handler is [`handlers::jobs::create`][h-create]. In order:
 
 **4.1** The request is authenticated (`AuthenticatedRequest`).
 
 **4.2** The workspace comes from the `X-Org-Id` and `X-Workspace-Id` headers; each can be an ID or a slug. [`resolve_schema`][resolve] turns the pair into the workspace's schema name. Every SQL statement after this runs with `search_path` set to that schema ([`scoped.rs`][scoped]).
 
-**4.3** `cron` is validated while the JSON is parsed ([`PgCronExpr`][cron-expr]). It must have exactly five fields (minute, hour, day-of-month, month, day-of-week), and must parse in the Rust `cron` crate once wrapped as `0 <expr> *`. Seconds and years are not allowed, so the smallest interval is one minute.
+**4.3** `cron` is validated while the JSON is parsed ([`PgCronExpr`][cron-expr]); a bad expression gets 400 `INVALID_REQUEST`. It must have exactly five fields (minute, hour, day-of-month, month, day-of-week), and must parse in the Rust `cron` crate once wrapped as `0 <expr> *`. Seconds and years are not allowed, so the smallest interval is one minute.
 
 **4.4** The endpoint must exist in this workspace. `INTERNAL` endpoints are rejected with 400 ([L47][h-internal]).
 
@@ -178,9 +252,46 @@ ON CONFLICT (job_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHI
 
 **5.5** The same command is hand-copied into the migration [`20260322000001_pg_cron.sql`][mig]. The two copies have to be kept in sync by hand.
 
+**The schedule is split across two places**, and only one of them decides when the job runs:
+
+```mermaid
+flowchart LR
+    subgraph CJ["cron.job row, owned by pg_cron"]
+        C1["schedule: the cron expression"]
+        C2["command: the INSERT ... SELECT"]
+    end
+    subgraph JR["jobs row, workspace schema"]
+        J1["cron_expression, a copy"]
+        J2["cron_timezone"]
+        J3["cron_next_run_at"]
+        J4["status, input, starts_at, ends_at"]
+    end
+    C1 -->|"decides when, in GMT"| C2
+    C2 -->|"reads on every tick"| J4
+    C2 -->|"inserts"| EXR["executions row"]
+    J1 -.->|"not read at run time"| U["Ignored when the job runs"]
+    J2 -.->|"not read at run time"| U
+    J3 -.->|"not read, never updated"| U
+```
+
 ## 6. Step 3: each tick
 
 The example is Monday 14 Dec 2026, schedule `0 9 * * MON-FRI`.
+
+```mermaid
+flowchart TD
+    A["pg_cron launcher checks schedules every minute, in GMT"] --> B{"This job's schedule matches the minute?"}
+    B -->|"no"| B1["Nothing happens"]
+    B -->|"yes"| C["Open a new connection to invokr_db and run the stored command. At most 32 run at once."]
+    C --> D{"Job ACTIVE, and now within starts_at .. ends_at?"}
+    D -->|"no"| D1["INSERT 0 0. No execution."]
+    D -->|"yes"| E{"Same job_id and key already inserted?"}
+    E -->|"yes"| D1
+    E -->|"no"| F["INSERT 0 1. New executions row: QUEUED, run_at = now"]
+    D1 --> G["One row in cron.job_run_details, status succeeded"]
+    F --> G
+    F --> H["Picked up by a worker, section 7"]
+```
 
 **6.1** pg_cron's launcher, a Postgres background process, checks schedules each minute **in GMT**. At 09:00 GMT this schedule matches. **→ Q1**
 
@@ -209,6 +320,28 @@ The example is Monday 14 Dec 2026, schedule `0 9 * * MON-FRI`.
 **6.8** If Postgres is down, restarting or failing over at 09:00, there is no 09:00 run and no make-up run later. **→ Q6**
 
 ## 7. Step 4: a worker claims the execution
+
+```mermaid
+flowchart TD
+    A["Poll loop iteration"] --> B{"Did the last poll find nothing?"}
+    B -->|"yes"| B1["Sleep 200 ms"] --> C
+    B -->|"no"| C["Wait for a free slot, 50 per process"]
+    C --> D["Get the workspace list, cached 30 s"]
+    D --> E["Spawn a poll task"]
+    E --> A
+    E --> T1
+    subgraph TASK["Poll task, holds one slot"]
+        T1["Take the next workspace in the list"] --> T2["BEGIN with search_path set to that workspace"]
+        T2 --> T3["Claim the oldest due QUEUED, RETRYING or PENDING row, FOR UPDATE SKIP LOCKED"]
+        T3 --> T4{"Got a row?"}
+        T4 -->|"no"| T5{"More workspaces left?"}
+        T5 -->|"yes"| T1
+        T5 -->|"no"| T6["Mark idle, release the slot"]
+        T4 -->|"yes"| T7["Row is RUNNING, attempt_count + 1. Load the job, status not checked."]
+        T7 --> T8["Run the pipeline, section 8. Transaction still open."]
+        T8 --> T9["COMMIT, release the slot"]
+    end
+```
 
 **7.1** Each worker process runs one poll loop ([`poller::run`][poll-run]) with 50 slots (`INVOKR_WORKER_MAX_CONCURRENT`). When a poll finds nothing, the loop sleeps 200 ms (`INVOKR_WORKER_POLL_INTERVAL_MS`) before polling again.
 
@@ -242,6 +375,28 @@ With idle workers, a tick is usually claimed within about 200 ms of the insert. 
 ## 8. Step 5: dispatch and result
 
 The code is [`pipeline::process_execution`][pipe].
+
+```mermaid
+flowchart TD
+    A["Claimed execution, RUNNING"] --> B{"Endpoint found?"}
+    B -->|"no"| F1["Execution FAILED"]
+    B -->|"yes"| C{"Config, secrets and templates resolve?"}
+    C -->|"no"| F2["Attempt FAILED, execution FAILED. TEMPLATE_RESOLUTION_FAILED, no retry."]
+    C -->|"yes"| D["Log: Dispatching"]
+    D --> E["Call the endpoint. HTTP: timeout_ms, default 5 s. Success = status in expected_status_codes."]
+    E --> G{"Succeeded?"}
+    G -->|"yes"| S1["Attempt SUCCESS, execution SUCCESS with output"]
+    G -->|"no"| H{"attempt_count below max_attempts?"}
+    H -->|"yes"| R1["Attempt FAILED, execution RETRYING, run_at = now + backoff"]
+    H -->|"no"| FX["Attempt FAILED, execution FAILED"]
+    S1 --> CM["COMMIT"]
+    R1 --> CM
+    FX --> CM
+    F1 --> CM
+    F2 --> CM
+    R1 -.->|"once run_at passes, claimed again"| A
+    E -.->|"worker dies before COMMIT"| RB["ROLLBACK: row back to its previous status, attempt and logs gone, endpoint called again later"]
+```
 
 **8.1** Loads the endpoint by name. If it is missing, the execution is marked FAILED ([L44][pipe-1]).
 
@@ -283,17 +438,54 @@ The code is [`pipeline::process_execution`][pipe].
 **9.1 Update**: `PUT /v1/jobs/{job_id}` ([`handlers::jobs::update`][h-update]).
 - Allowed only for CRON jobs that are ACTIVE and not INTERNAL.
 - Accepts `cron`, `timezone`, `input`, `starts_at` and `ends_at`. Fields left out keep their old values.
-- **Creates a new job row** with a new `job_id`, `version + 1` and `previous_version_id = old` ([`retire_and_replace`][db-replace]). The old row becomes RETIRED with `replaced_by_id = new`.
+- **Creates a new job row** with a new `job_id`, `version + 1` and `previous_version_id = old` ([`retire_and_replace`][db-replace]). The old row becomes RETIRED.
+- The old row's `replaced_by_id` is meant to point at the new row, but it is set to the **old row's own id**. The handler builds `new_job` by cloning the old job, so `new_job.job_id` is still the old id when it is bound. **→ Q14**
 - In the same transaction, it unschedules the old pg_cron entry and schedules a new one under the new `job_id` ([L431][h-update-cron]).
+- The old job is read without a lock before the transaction, and the retire step doesn't check that it changed a row. Two concurrent updates, or an update racing a cancel, can each create an ACTIVE version with its own pg_cron entry. **→ Q15**
 - Computes `next_run_at` from now, not from `starts_at`.
 - Doesn't validate `input` against the payload spec, doesn't copy `idempotency_key` to the new row, and can't clear `ends_at` once set. **→ Q14**
 - Leaves executions already QUEUED or RETRYING under the old `job_id` alone, so they still run with the old input. **→ Q5**
-- From then on the client must use the new `job_id`. `GET /v1/jobs/{id}/versions` shows the chain.
+- From then on the client must use the new `job_id`. `GET /v1/jobs/{id}/versions`, called with the newest id, walks back through `previous_version_id`.
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant API as invokr API
+    participant J as jobs table
+    participant CR as cron.job
+    participant EX as executions
+    C->>API: PUT /v1/jobs/J1 with a new cron, input or window
+    API->>J: read J1, must be CRON, ACTIVE, not INTERNAL. No lock.
+    Note over API,CR: one transaction from here
+    API->>J: UPDATE J1 to RETIRED where still ACTIVE, rows changed not checked
+    API->>J: INSERT J2 with version 2 and previous_version_id J1
+    API->>CR: unschedule invokr_ws_J1
+    API->>CR: schedule invokr_ws_J2
+    API->>J: COMMIT
+    API-->>C: 200 with job_id J2
+    Note over EX: J1 executions already QUEUED or RETRYING are untouched and still run, Q5
+```
 
 **9.2 Cancel**: `POST /v1/jobs/{job_id}/cancel` ([`handlers::jobs::cancel`][h-cancel]).
 - Rejected for INTERNAL jobs and for jobs already RETIRED.
 - In one transaction it sets `status = RETIRED` and `retired_at`, and unschedules the pg_cron entry ([L506][h-cancel-cron]).
 - For non-CRON jobs it also cancels PENDING and QUEUED executions. **For CRON jobs it doesn't.** **→ Q5**
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant API as invokr API
+    participant J as jobs table
+    participant CR as cron.job
+    participant EX as executions
+    C->>API: POST /v1/jobs/J1/cancel
+    Note over API,CR: one transaction
+    API->>J: UPDATE J1 to RETIRED where ACTIVE
+    API->>CR: unschedule invokr_ws_J1
+    API->>J: COMMIT
+    API-->>C: 200
+    Note over EX: J1 executions already QUEUED or RETRYING still run, Q5
+```
 
 **9.3 Reaching `ends_at`**
 - From the first tick after `ends_at`, the guard in 5.2 turns the insert into a no-op.
@@ -309,6 +501,23 @@ The code is [`pipeline::process_execution`][pipe].
 Changing the variable later only affects workspaces created afterwards ([config.rs][cfg-reaper]).
 
 **10.2** It runs exactly like a user job: pg_cron tick → `executions` row → worker claims it → INTERNAL dispatcher ([`internal.rs`][internal]) → [`reap_schema`][reap].
+
+```mermaid
+sequenceDiagram
+    participant CR as pg_cron
+    participant EX as executions
+    participant W as Worker
+    participant J as jobs
+    CR->>EX: every 15 min, INSERT a reaper execution as QUEUED
+    W->>EX: claim it, SKIP LOCKED so exactly one worker wins
+    W->>W: INTERNAL dispatcher runs task reaper
+    W->>J: UPDATE ACTIVE CRON jobs past ends_at to RETIRED, RETURNING job_id
+    loop each retired job
+        W->>CR: cron.unschedule invokr_ws_jobid
+    end
+    W->>EX: execution SUCCESS with retired_count
+    Note over CR,J: all on the worker's one transaction, committed together
+```
 
 **10.3** `reap_schema` runs:
 
@@ -356,24 +565,41 @@ The job is `0 9 * * MON-FRI`, timezone `UTC`, `starts_at` 14 Dec 2026, `ends_at`
 - The API stores and returns `next_run_at = 03:30 UTC` (09:00 IST).
 - pg_cron evaluates `0 9 * * *` in GMT, so it actually runs at **09:00 UTC = 14:30 IST**. **→ Q1**
 
+```mermaid
+flowchart LR
+    R["Request: 0 9 * * *, timezone Asia/Kolkata"] --> A["API computes next_run_at = 03:30 UTC, which is 09:00 IST"]
+    R --> P["pg_cron receives only 0 9 * * * and reads it in GMT"]
+    P --> F["Job actually runs at 09:00 UTC, which is 14:30 IST"]
+```
+
 ## 13. Status reference
 
 **Job:** `ACTIVE` → `RETIRED`, on cancel (9.2), when replaced by an update (9.1), or by the reaper (9.3).
 
+```mermaid
+stateDiagram-v2
+    [*] --> ACTIVE: POST /v1/jobs creates the row and the pg_cron entry
+    ACTIVE --> RETIRED: cancel, update to a new version, or reaper after ends_at
+    RETIRED --> [*]
+```
+
 **Execution created by a tick:**
 
+```mermaid
+stateDiagram-v2
+    [*] --> QUEUED: pg_cron tick inserts the row
+    QUEUED --> RUNNING: worker claims it
+    RUNNING --> SUCCESS: endpoint succeeded
+    RUNNING --> RETRYING: failed, attempts left
+    RETRYING --> RUNNING: run_at passed, claimed again
+    RUNNING --> FAILED: failed, no attempts left
+    QUEUED --> CANCELLED: execution cancel API
+    SUCCESS --> [*]
+    FAILED --> [*]
+    CANCELLED --> [*]
 ```
-QUEUED ──claim──▶ RUNNING ──success──────────────▶ SUCCESS
-                     │
-                     ├──fail, attempts left──▶ RETRYING ──run_at passes, claim──▶ RUNNING …
-                     │
-                     └──fail, none left──────▶ FAILED
 
-QUEUED ──POST /v1/executions/{id}/cancel──▶ CANCELLED
-worker crash before commit: RUNNING is rolled back to QUEUED
-```
-
-`PENDING` is used only by DELAYED jobs.
+If the worker dies before COMMIT, the move to `RUNNING` is rolled back and the row is `QUEUED` or `RETRYING` again. The execution cancel API (`POST /v1/executions/{id}/cancel`) only works on `PENDING` and `QUEUED` rows. `PENDING` is used only by DELAYED jobs.
 
 ## 14. Configuration and debugging
 
@@ -507,6 +733,15 @@ Each question names the steps it comes from. The aim is to agree, one at a time,
 - (d) Update computes `next_run_at` from now, ignoring a future `starts_at`.
 - (e) Creating a workspace runs in three separate commits; a failure part-way leaves a workspace without `schema_version`.
 - (f) A new workspace can wait up to 30 s before any worker polls it.
+- (g) Update sets the old row's `replaced_by_id` to the old row's own id instead of the new version's id (9.1). Following the version chain forward from an old id doesn't work.
+
+### Q15. Concurrent updates can leave two ACTIVE versions, both scheduled
+- **Steps:** 9.1.
+- **What happens:** update reads the job without a lock, then in its transaction runs `UPDATE … SET status = 'RETIRED' WHERE job_id = J1 AND status = 'ACTIVE'` without checking how many rows changed, and always inserts the new version and schedules it.
+- **Effect:**
+  - Two `PUT`s at the same time: the second one's `UPDATE` waits, then matches zero rows, but it still inserts J3 and schedules it. J2 and J3 are both ACTIVE at version 2, and each tick creates two executions.
+  - A `PUT` racing a cancel: the cancelled job comes back as a new ACTIVE version.
+- **To decide:** lock the row (`SELECT … FOR UPDATE`) inside the transaction, or fail the update when the retire changes zero rows.
 
 <!-- Permalinks: main @ 0fd76ee -->
 [base]: https://github.com/juspay/invokr/tree/0fd76ee1276b45064441906ee92d8c7b58ac43b8
