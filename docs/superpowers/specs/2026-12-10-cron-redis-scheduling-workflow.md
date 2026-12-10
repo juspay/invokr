@@ -3,6 +3,7 @@
 **Status:** proposal for discussion. Nothing here is built yet.
 **Base:** `main` at [`0fd76ee`][base] (v0.6.3). Every "today" link points at that commit.
 **Replaces:** pg_cron as the thing that decides *when* a CRON job runs.
+**Short version:** [2026-12-10-cron-redis-scheduling-summary.md](2026-12-10-cron-redis-scheduling-summary.md)
 
 ## Read this first: who does what
 
