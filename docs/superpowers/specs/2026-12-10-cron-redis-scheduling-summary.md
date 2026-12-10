@@ -116,11 +116,33 @@ Claims and retries are unchanged. One change: for CRON runs, the worker sends th
   outage.
 - Delivery is at least once, with a per-occurrence idempotency key.
 
-## 11. What changes compared with today
+## 11. Redis persistence (AOF) and AWS
+
+**AOF is optional.** Postgres is the record, so persistence only decides how often the watchdog has to step in:
+
+- If Redis loses its last few writes (for example, a failover to an asynchronous replica), the extra fires are
+  no-ops, and the watchdog restores any lost timer at most about 2.5 min late.
+- If Redis loses a whole node, that shard's sentinel disappears and the shard is rebuilt from Postgres.
+
+**Must have:** Redis 7+ or Valkey, Lua scripts and Streams, `maxmemory-policy noeviction`, at least one
+replica.
+
+| Where | Choice | What can be lost |
+|---|---|---|
+| Self-hosted | Redis 7+ or Valkey, AOF `everysec`, `noeviction`, 1 replica | About 1 s of writes in a crash restart |
+| **AWS (proposed)** | ElastiCache for Valkey, node-based, Multi-AZ, at least 1 replica, custom parameter group with `noeviction` (the default is `volatile-lru`) | Recent writes on failover. ElastiCache has no AOF: AWS documents Multi-AZ and AOF as mutually exclusive for Redis OSS |
+| AWS, add-on | ElastiCache durability, asynchronous writes. No extra cost | Up to 10 s. Failed nodes restore from a Multi-AZ log, so rebuilds become rare |
+| AWS, zero loss | ElastiCache durability with synchronous writes, or MemoryDB. Extra cost, and writes take single-digit ms | No acknowledged write |
+| AWS, serverless | ElastiCache Serverless | Works (our keys have no TTL, so nothing is evicted), but persistence isn't configurable |
+
+Before choosing, smoke-test Lua and Streams on the chosen AWS option. The AWS docs don't say whether they work
+with the durability option or on MemoryDB. Details are in §15.3 and D14 of the full doc.
+
+## 12. What changes compared with today
 
 | Today (pg_cron) | With Redis timers |
 |---|---|
-| Needs the pg_cron extension (preload, restart, superuser) | Needs Redis 7+ or Valkey (AOF `everysec`, `noeviction`) |
+| Needs the pg_cron extension (preload, restart, superuser) | Needs Redis 7+ or Valkey with `noeviction`. AOF is optional (§11) |
 | Ignores the time zone: a 09:00 IST job fires at 14:30 IST | Fires at 09:00 IST |
 | Dedup key built from `now()`, so repeated ticks aren't caught | Dedup key built from the occurrence time |
 | `cron_next_run_at` is wrong after the first run | Always holds the next fire |
@@ -131,7 +153,7 @@ Claims and retries are unchanged. One change: for CRON runs, the worker sends th
 There's no schema change in v1. Cutover is per workspace: unschedule pg_cron first, then arm the Redis timers.
 If both are live at once, every run happens twice.
 
-## 12. Decisions that need input
+## 13. Decisions that need input
 
 - **D10:** fixing time zones changes when existing non-UTC jobs fire. Do we notify their owners before
   cutover?
@@ -141,3 +163,4 @@ If both are live at once, every run happens twice.
 - **D12:** should we remove the reaper?
 - **D15:** library mode without Redis needs a Postgres-only fallback. Do we build it?
 - **D17:** should pg_cron be removed from the migrations that fresh installs run?
+- **D14:** which Redis on AWS: plain ElastiCache Multi-AZ, ElastiCache with durability, or MemoryDB?

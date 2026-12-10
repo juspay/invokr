@@ -747,7 +747,7 @@ Every row ends as a no-op duplicate or a bounded delay.
 | F6 | A ticker pod dies mid-script | The script is atomic: the timer moved, or it didn't | None |
 | F7 | Two ticker pods sweep the same shard | Scripts run one at a time per node; the second finds nothing | None |
 | F8 | Every ticker pod is down | Timers wait in Redis. Overdue ones fire on recovery under the misfire policy | Length of the outage; alert on scheduler lag |
-| F9 | Redis crash loses about the last 1 s of writes (AOF `everysec`), or a failover to a lagging replica | A lost FIRE loses its `ZREM` and `XADD` together, so the timer comes back and fires again (dedup absorbs it). A lost re-arm is found by the watchdog | One no-op duplicate, or up to about 2.5 min late |
+| F9 | Redis loses its most recent writes: a crash restart (about 1 s with AOF `everysec`), or a failover to an asynchronous replica (the normal case on ElastiCache, §15.3) | A lost FIRE loses its `ZREM` and `XADD` together, so the timer comes back and fires again (dedup absorbs it). A lost re-arm is found by the watchdog | One no-op duplicate, or up to about 2.5 min late |
 | F10 | A Redis node loses all its data | Its shards' sentinels are missing, so those shards are rebuilt from Postgres | Rebuild time; overdue runs follow the misfire policy |
 | F11 | Redis memory full | `noeviction` makes writes fail loudly (F1 path) instead of silently evicting timers | Alert well before this happens |
 
@@ -824,15 +824,66 @@ INVOKR_WORKER_ROLES=poller,ticker,booker     (default: all three)
 
 The shard count (64) is a constant, not a setting: changing it means a full rebuild.
 
-### 15.3 Redis requirements
+### 15.3 Redis requirements and persistence (AOF)
+
+**15.3.1 Must have.**
+
+| Requirement | Why |
+|---|---|
+| Redis 7+ or Valkey | `TIME` inside a script that writes is safe only with effect-based script replication (8.4) |
+| Lua scripts (`EVALSHA`) and Streams (`XADD`, `XREADGROUP`, `XAUTOCLAIM`, `XDEL`) | The FIRE script (§8) and the fires stream (9.1) |
+| Timers are never evicted: `maxmemory-policy noeviction` | Eviction would silently delete timers. Our keys have no TTL, so a `volatile-*` policy also never evicts them. A full Redis then rejects writes, which takes the F1 path, instead of losing timers |
+| At least one replica, with automatic failover | Restarting a primary that has no replica loses everything, which forces a full rebuild (12.3) |
+
+**15.3.2 AOF is optional.** Postgres is the record (I1). Persistence decides how often the watchdog or a
+rebuild has to step in. It never decides whether a run is lost.
+
+| What Redis loses | When, without AOF | Effect on CRON runs |
+|---|---|---|
+| Its most recent writes | Failover to a replica (replication is asynchronous) | A lost FIRE step brings the timer back, and the extra fire is a no-op. A lost re-arm or API `ZADD` is restored by the watchdog, at most about 2.5 min late. A lost `XACK` causes a redelivery, which is a no-op (F9) |
+| A whole node's data | A node lost with no replica, or with its replica | The shard's sentinel disappears, and the shard is rebuilt from Postgres. Runs due during the rebuild are late, and past 5 min the misfire policy applies (F10) |
+
+On self-hosted Redis, AOF with `everysec` limits a crash restart to losing about the last second of writes,
+at little cost. Turn it on wherever it's available:
 
 ```text
-# Redis >= 7.0, or Valkey
+# self-hosted Redis >= 7.0, or Valkey
 appendonly yes
-appendfsync everysec          # at most ~1 s lost in a crash, covered by I1 and the watchdog
-maxmemory-policy noeviction   # eviction would silently delete timers
+appendfsync everysec          # optional: at most ~1 s lost in a crash restart
+maxmemory-policy noeviction   # required
 # at least one replica. Cluster optional: keys are already hash-tagged
 ```
+
+**15.3.3 On AWS.** Plain ElastiCache doesn't give you AOF. For Redis OSS, AWS documents Multi-AZ and AOF as
+mutually exclusive ([failover docs][aws-failover]). The current parameter docs list `appendonly` and
+`appendfsync` as not supported ([parameter docs][aws-params]). The choices are:
+
+| Option | Persistence | Effect on this design | Cost |
+|---|---|---|---|
+| **ElastiCache for Valkey or Redis OSS**, node-based, Multi-AZ, at least 1 replica | No AOF. Replication is asynchronous, so a failover can lose recent writes | Works. Lost timers are restored by the watchdog, at most about 2.5 min late | Baseline |
+| **ElastiCache for Valkey + durability, asynchronous writes** ([durability docs][aws-durability]) | Multi-AZ transactional log. Up to the last 10 s can be lost. If the log is more than 10 s behind, the primary rejects writes until it catches up | Works. Failed nodes restore from the log, so whole-shard rebuilds become rare. Rejected writes take the F1 path in the API and the 9.10 path in the booker | No extra cost beyond node-hours |
+| **ElastiCache for Valkey + durability, synchronous writes** | No acknowledged write is lost. Writes take single-digit ms | Timers are effectively never lost, so the watchdog should stay at 0 | Extra cost |
+| **MemoryDB for Valkey** ([MemoryDB docs][memorydb]) | Every write is acknowledged only after it reaches the Multi-AZ log | Same as synchronous durability | Highest |
+| **ElastiCache Serverless** ([limits][aws-serverless]) | Not configurable: no parameter groups, eviction fixed at `volatile-lru`. Durability isn't documented for it | Works: our keys have no TTL, so they are never evicted, and every script call names its keys. No control over persistence | Pay per use |
+
+Notes:
+
+- The ElastiCache default parameter group sets `maxmemory-policy volatile-lru`, on durable clusters too. Use a
+  custom parameter group with `noeviction`.
+- AWS's failover page mentions durability for Valkey 9.0+. Check which engine versions and regions the team
+  can use.
+- The AWS pages don't say whether Lua and Streams work with the durability option or on MemoryDB. Both are
+  standard on node-based ElastiCache. **Before choosing, smoke-test the chosen option**: `EVALSHA` FIRE (with
+  `TIME`), `XREADGROUP`, `XAUTOCLAIM`, `XACK`, `XDEL`, in cluster mode.
+
+**15.3.4 Proposal.**
+
+- **Self-hosted:** Redis 7+ or Valkey, AOF `everysec`, `noeviction`, at least 1 replica.
+- **AWS:** ElastiCache for Valkey, node-based, Multi-AZ with at least 1 replica, and a custom parameter group
+  with `noeviction`. Turn on asynchronous durability where it's available. Use synchronous durability or
+  MemoryDB only if even a 2.5-min-late run after a failover is unacceptable.
+
+**→ D14**
 
 The workspace already depends on the `redis` crate (0.25, `tokio-comp` and `aio`) at [Cargo.toml:54][redis-dep].
 Today it's optional, behind the worker's `redis-stream` feature. This change makes it a normal dependency of
@@ -977,7 +1028,7 @@ Each has a proposal so we can agree or disagree point by point.
 | D11 | Idempotency header for CRON runs | `cron_<job_id>_<scheduled_for ms>`, unique per occurrence | Execution id (unique, but differs if an occurrence is ever booked twice); keep today's job key |
 | D12 | Reaper | Remove it: the booker retires at `ends_at` | Keep it as a safety net |
 | D13 | Watchdog every 30 s, overdue after 2 min? | Yes | Tighter for faster recovery, at the cost of more false alarms when bookers lag |
-| D14 | Redis requirements | Redis 7+ or Valkey, AOF `everysec`, `noeviction`, one replica. Cluster supported from day one, since keys are already hash-tagged | Standalone only at first. Also check that the managed Redis each team uses allows Lua scripts and streams |
+| D14 | Redis requirements and persistence | Must have: Redis 7+ or Valkey, Lua and Streams, `noeviction`, one replica. AOF optional. On AWS: ElastiCache for Valkey, Multi-AZ, `noeviction` parameter group, asynchronous durability where available (§15.3). Cluster supported from day one, since keys are already hash-tagged | Synchronous durability or MemoryDB for zero timer loss (extra cost); ElastiCache Serverless (no control over persistence); standalone only at first. Smoke-test Lua and Streams on the chosen option either way |
 | D15 | Library mode | Arm through the timer store; run ticker and booker in the host process; Postgres-only store when there's no Redis | Require Redis for library-mode CRON |
 | D16 | Cutover granularity | Per workspace, with a marker on `public.workspaces` | All at once, with a short freeze on CRON writes |
 | D17 | `CREATE EXTENSION pg_cron` in `migrations/20260322000001_pg_cron.sql` for fresh installs | Move pg_cron setup out of the default migration path (an optional script for installs still on pg_cron during the transition) | Leave it in (fresh installs still need pg_cron until release 2) |
@@ -1023,3 +1074,8 @@ Each has a proposal so we can agree or disagree point by point.
 [redis-dep]: https://github.com/juspay/invokr/blob/0fd76ee1276b45064441906ee92d8c7b58ac43b8/Cargo.toml#L54
 [config-worker]: https://github.com/juspay/invokr/blob/0fd76ee1276b45064441906ee92d8c7b58ac43b8/crates/common/src/config.rs#L140-L151
 [helm-migration]: https://github.com/juspay/invokr/blob/0fd76ee1276b45064441906ee92d8c7b58ac43b8/helm/values.yaml#L161-L175
+[aws-failover]: https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/AutoFailover.html
+[aws-params]: https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/ParameterGroups.Engine.html
+[aws-durability]: https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Durability.Options.html
+[aws-serverless]: https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/RedisConfiguration.html
+[memorydb]: https://docs.aws.amazon.com/memorydb/latest/devguide/what-is-memorydb.html
