@@ -52,6 +52,11 @@ There are three keys per shard `s` (0–63). A job always lives in shard `s = cr
 | `ivk:fires:{s}` | Stream | One entry per due timer, with fields `job` (the member) and `scheduled_for` (the score) | Ticker (`XADD` inside FIRE) | Booker, through the consumer group |
 | `ivk:epoch:{s}` | String | Sentinel: the time this shard was last rebuilt | Booker, after a rebuild | Watchdog (`EXISTS`) |
 
+**`scheduled_for`** is the time the run was *supposed* to happen, the timer's score, not the time any code
+ran. It never changes for an occurrence, however many times the fire is delivered. The booker uses it to
+check the fire against `cron_next_run_at`, as the execution's `run_at`, in the dedup key
+`cron_<job_id>_<scheduled_for>`, and to compute the next fire time, so the schedule never drifts.
+
 Example for one job (workspace schema `payments`, `0 9 * * *` in `Asia/Kolkata`, shard 52):
 
 ```text
@@ -135,7 +140,7 @@ watchdog finds it.
 
 ## 6. Booker (the core)
 
-For each fire `(job, t)`:
+For each fire `(job, t)`, where `t` is its `scheduled_for`:
 
 1. Lock the job row (`SELECT … FOR UPDATE`).
 2. If the job is gone or not ACTIVE: ack the fire and stop.
