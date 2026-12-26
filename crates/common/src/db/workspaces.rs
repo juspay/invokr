@@ -193,7 +193,7 @@ async fn provision_reaper(
     )
     .bind(REAPER_ENDPOINT_NAME)
     .bind(EndpointType::INTERNAL.to_string())
-    .bind(TriggerType::CRON.as_str())
+    .bind(TriggerType::CRON.to_string())
     .bind(cron_expression)
     .fetch_one(&mut *tx)
     .await?;

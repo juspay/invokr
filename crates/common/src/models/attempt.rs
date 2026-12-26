@@ -1,20 +1,12 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
+use strum::{Display, EnumString};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Display, EnumString)]
 pub enum AttemptStatus {
     SUCCESS,
     FAILED,
-}
-
-impl AttemptStatus {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::SUCCESS => "SUCCESS",
-            Self::FAILED => "FAILED",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]

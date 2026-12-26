@@ -19,8 +19,8 @@ pub async fn create(
     // dogfooded reaper) and are provisioned at workspace-creation time —
     // never through the public API. Reject them explicitly so the constraint
     // doesn't have to do it with an opaque "violates check" error.
-    match EndpointType::from_str_val(&body.endpoint_type) {
-        None | Some(EndpointType::INTERNAL) => {
+    match body.endpoint_type.parse::<EndpointType>() {
+        Err(_) | Ok(EndpointType::INTERNAL) => {
             return Err(AppError::InvalidRequest(format!(
                 "Invalid endpoint type: {}. Must be HTTP, KAFKA, or REDIS_STREAM",
                 body.endpoint_type

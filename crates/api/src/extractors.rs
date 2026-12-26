@@ -12,6 +12,7 @@ use invokr_common::{
 use std::{
     future::{self, Future},
     pin::Pin,
+    str::FromStr,
 };
 
 use crate::{auth::Caller, router::AppState};
@@ -211,10 +212,9 @@ fn last_scalar(pairs: &[(String, String)], key: &str) -> Option<String> {
 /// Validated, de-duplicated enum list for `key`. Accepts repeated params
 /// (`?status=A&status=B`, from the SDK) or comma-separated (`?status=A,B`, from
 /// the dashboard); an invalid token is a 400.
-fn parse_filter_list<T: PartialEq>(
+fn parse_filter_list<T: PartialEq + FromStr>(
     pairs: &[(String, String)],
     key: &str,
-    parse: impl Fn(&str) -> Option<T>,
     label: &str,
 ) -> Result<Vec<T>, AppError> {
     let mut out: Vec<T> = Vec::new();
@@ -224,8 +224,9 @@ fn parse_filter_list<T: PartialEq>(
             if token.is_empty() {
                 continue;
             }
-            let parsed = parse(token)
-                .ok_or_else(|| AppError::InvalidRequest(format!("Invalid {label}: {token}")))?;
+            let parsed = token
+                .parse()
+                .map_err(|_| AppError::InvalidRequest(format!("Invalid {label}: {token}")))?;
             if !out.contains(&parsed) {
                 out.push(parsed);
             }
@@ -260,15 +261,10 @@ fn parse_job_filters(pairs: &[(String, String)]) -> Result<db::jobs::JobFilters,
     }
     Ok(db::jobs::JobFilters {
         job_id: last_scalar(pairs, "job_id"),
-        status: parse_filter_list(pairs, "status", JobStatus::from_str_val, "status")?,
-        trigger: parse_filter_list(pairs, "trigger_type", TriggerType::from_str_val, "trigger")?,
+        status: parse_filter_list::<JobStatus>(pairs, "status", "status")?,
+        trigger: parse_filter_list::<TriggerType>(pairs, "trigger_type", "trigger")?,
         endpoint: last_scalar(pairs, "endpoint"),
-        endpoint_type: parse_filter_list(
-            pairs,
-            "endpoint_type",
-            EndpointType::from_str_val,
-            "endpoint_type",
-        )?,
+        endpoint_type: parse_filter_list::<EndpointType>(pairs, "endpoint_type", "endpoint_type")?,
         created_after,
         created_before,
     })

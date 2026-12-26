@@ -27,8 +27,10 @@ pub async fn create(
 ) -> Result<HttpResponse, AppError> {
     let prefix = state.prefix();
 
-    let trigger = TriggerType::from_str_val(&body.trigger)
-        .ok_or_else(|| AppError::InvalidRequest(format!("Invalid trigger: {}", body.trigger)))?;
+    let trigger = body
+        .trigger
+        .parse::<TriggerType>()
+        .map_err(|_| AppError::InvalidRequest(format!("Invalid trigger: {}", body.trigger)))?;
 
     let mut conn = invokr_common::db::scoped::scoped_connection(&state.pool, &ws.0.schema_name)
         .await
@@ -44,7 +46,7 @@ pub async fn create(
     // invariant has to hold on the job side, or a user could stack their own
     // jobs against an internal endpoint (extra reaper sweeps, or one-off
     // IMMEDIATE/DELAYED reaper invocations).
-    if EndpointType::from_str_val(&ep.endpoint_type) == Some(EndpointType::INTERNAL) {
+    if ep.endpoint_type.parse() == Ok(EndpointType::INTERNAL) {
         return Err(AppError::InvalidRequest(format!(
             "Endpoint '{}' is internal and cannot be used for user-created jobs",
             body.endpoint
@@ -374,7 +376,7 @@ pub async fn update(
     // INTERNAL jobs are invokr-managed (today: the dogfooded reaper). Changing
     // the schedule or pushing ends_at into the past would break monitoring for
     // this workspace, with nothing left to re-provision the job afterwards.
-    if EndpointType::from_str_val(&old_job.endpoint_type) == Some(EndpointType::INTERNAL) {
+    if old_job.endpoint_type.parse() == Ok(EndpointType::INTERNAL) {
         return Err(AppError::JobNotUpdatable(
             "Internal invokr jobs cannot be modified through the API".into(),
         ));
@@ -483,7 +485,7 @@ pub async fn cancel(
     // INTERNAL jobs are invokr-managed (today: the dogfooded reaper). Cancelling
     // one would stop the reaper from sweeping this workspace, with no surviving
     // bootstrap path to bring it back.
-    if EndpointType::from_str_val(&job.endpoint_type) == Some(EndpointType::INTERNAL) {
+    if job.endpoint_type.parse() == Ok(EndpointType::INTERNAL) {
         return Err(AppError::Conflict(
             "Internal invokr jobs cannot be cancelled through the API".into(),
         ));
