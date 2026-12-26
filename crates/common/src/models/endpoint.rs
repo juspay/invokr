@@ -1,9 +1,9 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
-use std::fmt;
+use strum::{Display, EnumString};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Display, EnumString)]
 #[allow(non_camel_case_types)]
 pub enum EndpointType {
     HTTP,
@@ -13,33 +13,6 @@ pub enum EndpointType {
     /// Not user-creatable — provisioned at workspace-creation time for internal
     /// jobs whose "dispatch" is a Rust function rather than a network call.
     INTERNAL,
-}
-
-impl fmt::Display for EndpointType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl EndpointType {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::HTTP => "HTTP",
-            Self::KAFKA => "KAFKA",
-            Self::REDIS_STREAM => "REDIS_STREAM",
-            Self::INTERNAL => "INTERNAL",
-        }
-    }
-
-    pub fn from_str_val(s: &str) -> Option<Self> {
-        match s {
-            "HTTP" => Some(Self::HTTP),
-            "KAFKA" => Some(Self::KAFKA),
-            "REDIS_STREAM" => Some(Self::REDIS_STREAM),
-            "INTERNAL" => Some(Self::INTERNAL),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

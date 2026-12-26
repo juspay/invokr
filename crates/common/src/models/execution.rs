@@ -1,8 +1,9 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
+use strum::{Display, EnumString};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Display, EnumString)]
 pub enum ExecutionStatus {
     PENDING,
     QUEUED,
@@ -11,20 +12,6 @@ pub enum ExecutionStatus {
     SUCCESS,
     FAILED,
     CANCELLED,
-}
-
-impl ExecutionStatus {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::PENDING => "PENDING",
-            Self::QUEUED => "QUEUED",
-            Self::RUNNING => "RUNNING",
-            Self::RETRYING => "RETRYING",
-            Self::SUCCESS => "SUCCESS",
-            Self::FAILED => "FAILED",
-            Self::CANCELLED => "CANCELLED",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]

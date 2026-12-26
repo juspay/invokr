@@ -219,22 +219,14 @@ fn build_list_query(
     if !filters.status.is_empty() {
         conditions.push(format!("status = ANY(${n})"));
         binds.push(BindValue::Array(
-            filters
-                .status
-                .iter()
-                .map(|s| s.as_str().to_string())
-                .collect(),
+            filters.status.iter().map(|s| s.to_string()).collect(),
         ));
         n += 1;
     }
     if !filters.trigger.is_empty() {
         conditions.push(format!("trigger_type = ANY(${n})"));
         binds.push(BindValue::Array(
-            filters
-                .trigger
-                .iter()
-                .map(|x| x.as_str().to_string())
-                .collect(),
+            filters.trigger.iter().map(|x| x.to_string()).collect(),
         ));
         n += 1;
     }
@@ -244,7 +236,7 @@ fn build_list_query(
             filters
                 .endpoint_type
                 .iter()
-                .map(|x| x.as_str().to_string())
+                .map(|x| x.to_string())
                 .collect(),
         ));
         n += 1;
